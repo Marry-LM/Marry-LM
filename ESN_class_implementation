@@ -1,0 +1,285 @@
+# Third party package imports
+import numpy as np
+import tensorflow as tf
+from matplotlib import pyplot as plt
+from scipy.optimize import minimize
+
+# Local package imports
+import pstfd_project.candidate_terms as funcs
+from pstfd_project.general_utilities import find_local_maxima
+from pstfd_project.model_functions import init_fourrier_prediction, run_prediction
+
+
+class ESN(tf.Module):
+    def __init__ (self, res_size, input_dim, output_dim, spectral_radius=0.95, alpha = 0.2 , a = 0.1, sparsity=0.1, random_seed=None, bypass = False):
+        '''
+        a - Input scaling for W_in
+        alpha - leaking rate
+        spectral radius - groesster Betrag der Eigenwerte Matrix W (stabilitaet & Sensitivitaet)
+        sparsity - probability for a connection to be nonzero (e.g. sparsity = 0.1 -> 10% of the elements[connections] are non zero)
+        bypass = True : input and the reservoir state are passed together to compute the output.
+        bypass = False : only the reservoir state is passed to compute the output.
+
+        '''
+
+        super().__init__()
+
+        self.input_dim = input_dim
+        self.res_size = res_size
+        self.output_dim = output_dim
+        self.spectral_radius = spectral_radius
+        self.alpha = alpha
+        self.a = a
+        self.sparsity = sparsity
+        self.random_seed = random_seed
+        self.bypass = bypass
+
+        if random_seed is not None:
+            np.random.seed(random_seed)
+            tf.random.set_seed(random_seed)
+
+        #for smd case study
+        #tf.random.set_seed(42) #ensures same weights
+        #self.initial_state = np.random.uniform(res_size)
+
+
+        # Define a fixed initial state for the object
+        self.initial_state = np.random.uniform(-1, 1, res_size)  # Fixed random initial state
+        self.state = self.initial_state  # Set the current state to the initial state
+
+        #initialize design matrix for W_out
+        if self.bypass:
+            self.W_out = np.zeros((output_dim, res_size + input_dim + 1)) #+1 fuer Bias term
+        else:
+            self.W_out = np.zeros((output_dim, res_size + 1))
+
+        #Initilize W and W_in
+        #W_radius = spectral radius of W, spectral radius = absolute spectral radius we want to have/ tune
+        #W random sparse matrix with uniformly distributed values
+        random_matrix =  tf.random.uniform([res_size, res_size], minval=-1, maxval=1)
+        sparsity_mask = tf.cast(tf.random.uniform([res_size, res_size]) < sparsity, tf.float32)
+        W = tf.multiply(random_matrix, sparsity_mask)
+        W_radius = np.max(np.abs(np.linalg.eigvals(W)))
+        if W_radius == 0:
+            W_radius = 1
+        self.W = W * (self.spectral_radius / W_radius)
+
+        #W_in random matrix, same distribution as W, typically dense, can be sparse to speed up updating 
+        self.W_in = tf.random.uniform([res_size, input_dim + 1], minval=-a, maxval=a)
+
+    
+
+    def update_state(self,input_data):
+        input_data = np.asarray(input_data).flatten()
+        if input_data.shape[0] != self.input_dim + 1:  # +1 accounts for bias input
+            raise ValueError(f"Expected input dimension {self.input_dim + 1}, got {input_data.shape[0]}")
+        input_component = np.dot(self.W_in, input_data)
+        state_component = np.dot(self.W, self.state)
+        updated_state = np.tanh(input_component + state_component)
+        self.state = (1 - self.alpha) * self.state + self.alpha * updated_state
+        return self.state
+    
+    def BYPASS_update_state(self,input_data):
+            input_data = np.asarray(input_data).flatten()
+            if input_data.shape[0] != self.input_dim + 1:  # +1 accounts for bias input
+                raise ValueError(f"Expected input dimension {self.input_dim + 1}, got {input_data.shape[0]}")
+            if self.bypass:
+                input_component = np.dot(self.W_in, input_data)
+            else:
+                # input_component = np.zeros(self.res_size)
+                input_component = 0.1 * np.dot(self.W_in, input_data)
+            state_component = np.dot(self.W, self.state)
+            updated_state = np.tanh(input_component + state_component)
+            self.state = (1 - self.alpha) * self.state + self.alpha * updated_state
+            return self.state
+
+
+
+    
+    def train(self, train_input, train_output, beta): #transient_time=None, dt=None
+        """
+        Train the Echo State Network using Ridge Regression (Tikhonov Regularization) for W_out.
+        
+        Args:
+            X_train (np.ndarray): Training data (T x input_dim), where T is the number of time steps.
+            Y_train (np.ndarray): Target output (T x output_dim).
+            beta (float): Regularization coefficient for Ridge Regression.
+        
+        self.state = self.initial_state  # Reset the state
+        states = []
+        for input_data in train_input:  # Beginne nach dem transienten Bereich
+            input_data = np.hstack(([1], input_data))  # Add bias term
+            self.update_state(input_data)
+            if self.bypass :
+                states.append(np.hstack(([1], input_data, self.state)))
+            else:
+                states.append(np.hstack(([1],  self.state)))  # Add state to design matrix
+        if transient_time is not None and dt is not None:
+            trans_idx = int(np.round(transient_time/dt))
+            X = np.vstack(states[trans_idx:])  # Shape: (time_steps, 1 + input_dim + res_size)
+            Y_target = np.array(train_output[trans_idx:])  # Shape: (time_steps, output_dim)
+        else :
+            X = np.vstack(states)
+            Y_target = np.array(train_output)
+        """
+        self.state = self.initial_state  # Reset the state
+        states = []
+        for input_data in train_input:  # Beginne nach dem transienten Bereich
+            input_data = np.hstack(([1], input_data))  # Add bias term
+            self.update_state(input_data)
+            if self.bypass :
+                states.append(np.hstack(([1], input_data, self.state)))
+            else:
+                states.append(np.hstack(([1],  self.state)))  # Add state to design matrix
+
+        #trans_idx = int(np.round(0.02/dt)) #transient_time = 0.02 from neuron activation plot
+        #X = np.vstack(states[trans_idx:])  # Shape: (time_steps, 1 + input_dim + res_size)
+        #Y_target = np.array(train_output[trans_idx:])  # Shape: (time_steps, output_dim)
+        X = np.vstack(states)  # Shape: (time_steps, 1 + input_dim + res_size)
+        Y_target = np.array(train_output)  # Shape: (time_steps, output_dim)
+
+        # Ridge regression to solve W_out
+        XtX = np.dot(X.T, X)
+        reg_term = beta * np.eye(XtX.shape[0])  # Add regularization
+        self.W_out = np.linalg.solve(XtX + reg_term, np.dot(X.T, Y_target)).T  # Solve W_out.T @ XtX = Xt @ Y
+
+    def collect_states(self, input):
+        """
+        Collect reservoir states for given input sequence. (to analyze the reservoir dynamics later)
+        """
+        self.state = self.initial_state.copy()  # Zustand zurücksetzen
+        states = []
+        for input_data in input:
+            input_data = np.hstack(([1], input_data))
+            self.update_state(input_data)
+            states.append(self.state.copy())
+        return np.array(states)
+
+    def predict(self, inputs):
+
+        """
+        Predict outputs given input sequence.
+        """
+        self.state = self.initial_state.copy() #reset state
+        time_steps = inputs.shape[0]
+        predictions = np.zeros((time_steps, self.output_dim))
+        for t in range(time_steps):
+            input_data = np.hstack(([1], inputs[t]))  # Add bias term
+            self.update_state(input_data)
+            if self.bypass:
+                predictions[t] = np.dot(self.W_out, np.hstack(([1], input_data, self.state)))
+            else:
+                predictions[t] = np.dot(self.W_out, np.hstack(([1], self.state)))
+        return predictions
+    
+class unbiased_ESN(tf.Module):
+    def __init__ (self, res_size, input_dim, output_dim, spectral_radius=0.95, alpha = 0.2 , a = 0.1, sparsity=0.1, random_seed=None, bypass = False):
+        '''
+        a - Input scaling for W_in
+        alpha - leaking rate
+        spectral radius - groesster Betrag der Eigenwerte Matrix W (stabilitaet & Sensitivitaet)
+        sparsity - elements in W_in zero
+
+        bypass = True : input and the reservoir state are passed together to compute the output.
+        bypass = False : only the reservoir state is passed to compute the output.
+
+        '''
+
+        super().__init__()
+
+        self.input_dim = input_dim
+        self.res_size = res_size
+        self.output_dim = output_dim
+        self.spectral_radius = spectral_radius
+        self.alpha = alpha
+        self.a = a
+        self.sparsity = sparsity
+        self.random_seed = random_seed
+
+        if random_seed is not None:
+            np.random.seed(random_seed)
+            tf.random.set_seed(random_seed)
+
+        # Define a fixed initial state for the object
+        self.initial_state = np.random.uniform(-1, 1, res_size)  # Fixed random initial state
+        self.state = self.initial_state   #.copy()  # Set the current state to the initial state
+
+        self.bypass = bypass
+
+        #initialize design matrix for W_out
+        if self.bypass:
+            self.W_out = np.zeros((output_dim, res_size + input_dim ))
+        else:
+            self.W_out = np.zeros((output_dim, res_size ))
+
+        #Initilize W and W_in
+        #W_radius = spectral radius of W, spectral radius = absolute spectral radius we want to have/ tune
+        #W random sparse matrix with uniformly distributed values
+        random_matrix =  tf.random.uniform([res_size, res_size], minval=-1, maxval=1)
+        sparsity_mask = tf.cast(tf.random.uniform([res_size, res_size]) < sparsity, tf.float32)
+        W = tf.multiply(random_matrix, sparsity_mask)
+        W_radius = np.max(np.abs(np.linalg.eigvals(W)))
+        if W_radius == 0:
+            W_radius = 1
+        self.W = W * (self.spectral_radius / W_radius)
+
+        #W_in random matrix, same distribution as W, typically dense, can be sparse to speed up updating 
+        self.W_in = tf.random.uniform([res_size, input_dim], minval=-a, maxval=a)
+
+    
+
+    def update_state(self,input_data):
+        input_data = np.asarray(input_data).flatten()
+        if input_data.shape[0] != self.input_dim:
+            raise ValueError(f"Expected input dimension {self.input_dim}, got {input_data.shape[0]}")
+        input_component = np.dot(self.W_in, input_data)
+        state_component = np.dot(self.W, self.state)
+        updated_state = np.tanh(input_component + state_component)
+        self.state = (1 - self.alpha) * self.state + self.alpha * updated_state
+        return self.state
+
+
+    
+    def train(self, train_input, train_output, beta):
+        """
+        Train the Echo State Network using Ridge Regression (Tikhonov Regularization) for W_out.
+        
+        Args:
+            X_train (np.ndarray): Training data (T x input_dim), where T is the number of time steps.
+            Y_train (np.ndarray): Target output (T x output_dim).
+            beta (float): Regularization coefficient for Ridge Regression.
+        """
+        #trans_idx = int(np.round(transient_time/dt,0))
+        self.state = self.initial_state  # Reset the state
+        states = []
+        for input_data in train_input:  # Beginne nach dem transienten Bereich
+            self.update_state(input_data)
+            if self.bypass :
+                states.append(np.hstack((input_data, self.state)))
+            else:
+                states.append((self.state)) #Add state to design matrix
+        X = np.vstack(states)  # Shape: (time_steps, input_dim + res_size)
+        Y_target = np.array(train_output)  # Shape: (time_steps, output_dim)
+
+        # Ridge regression to solve W_out
+        XtX = np.dot(X.T, X)
+        reg_term = beta * np.eye(XtX.shape[0])  # Add regularization
+        self.W_out = np.linalg.solve(XtX + reg_term, np.dot(X.T, Y_target)).T  # Solve W_out.T @ XtX = Xt @ Y
+
+
+
+    def predict(self, inputs):
+
+        """
+        Predict outputs given input sequence.
+        """
+        self.state = self.initial_state #reset state
+        time_steps = inputs.shape[0]
+        predictions = np.zeros((time_steps, self.output_dim))
+        for t in range(time_steps):
+            self.update_state(inputs[t])
+            if self.bypass:
+                predictions[t] = np.dot(self.W_out, np.hstack((inputs[t], self.state)))
+            else:
+                predictions[t] = np.dot(self.W_out, self.state)
+        return predictions
